@@ -10,7 +10,9 @@ on:
       - 'android/**'
       - 'lib/android_update/**'
       - 'lib/update/**'
-      - 'packages/super_native_extensions/cargokit/**'
+      - 'packages/super_native_extensions/android/**'
+      - 'packages/super_native_extensions/hook/**'
+      - 'packages/super_native_extensions/rust/**'
       - 'test/android_update/**'
       - 'test/update/**'
       - 'tool/release/android_release_metadata.py'
@@ -65,7 +67,7 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
           df -h
-      - uses: actions/setup-java@v6.1.0
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
           java-version: '17'
