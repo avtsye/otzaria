@@ -769,6 +769,18 @@ jobs:
             throw "Bundled flutter_windows.dll ($bundledSha) is not the patched engine ($env:PATCHED_FLUTTER_DLL_SHA256)"
           }
 
+      # שומר עותק נייד מיד אחרי שהקומפילציה הצליחה, לפני שער האימות שעלול לעצור
+      # את יתר שלבי האריזה. כך כשל מאוחר לא מוחק את תוצר הבנייה מה-runner.
+      - name: Upload emergency Windows x64 build (before verification)
+        if: always() && hashFiles('build/windows/x64/runner/Release/otzaria.exe') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: otzaria-windows-x64-emergency-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/windows/x64/runner/Release/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 14
+
       - name: Verify permanent SDK and complete Windows x64 bundle
         shell: pwsh
         run: |
