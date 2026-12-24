@@ -39,6 +39,7 @@ import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/search/search_defaults.dart';
 import 'package:otzaria/search/search_dialog_query.dart';
 import 'package:otzaria/search/search_query_builder.dart';
+import 'package:otzaria/plugins/models/plugin_book_filter.dart';
 import 'package:otzaria/plugins/models/plugin_search_dialog_item.dart';
 import 'package:otzaria/plugins/services/plugin_page_launcher.dart';
 import 'package:otzaria/plugins/services/plugin_search_dialog_registry.dart';
@@ -231,6 +232,13 @@ class _SearchDialogState extends State<SearchDialog> {
   /// בחירת היקף החיפוש המאוחדת — facets קטגוריאליים (עץ/ספרים) וממדיים
   /// (תקופה/מחבר/ספרי יסוד) יחד. נשלט ע"י [SearchScopeMenuButton].
   Set<String> _scopeSelection = {'/'};
+  PluginFilterSearchScope _pluginScope = PluginFilterSearchScope(const []);
+
+  PluginFilterSearchScope get _pluginSearchScope =>
+      _pluginScope = _pluginScope.withSelection(
+        _scopeSelection,
+        context.read<LibraryBloc?>()?.state.loadedLibrary,
+      );
   List<String>? _historyResultFilter;
   final ValueNotifier<bool> _advancedControlsHasFocus = ValueNotifier(false);
   final MenuController _historyMenuController = MenuController();
@@ -277,6 +285,18 @@ class _SearchDialogState extends State<SearchDialog> {
   String? get _lockedSemanticBookFacet =>
       _editedSemanticTab?.lockedBookFacet ??
       _historySemanticSearch?.lockedBookFacet;
+
+  /// הספר שהדיאלוג נעול לחיפוש בו, אם יש.
+  String? get _semanticBookFacet {
+    final book = widget.semanticBook;
+    return _lockedSemanticBookFacet ??
+        (book == null
+            ? null
+            : FacetHelper.buildBookFacet(
+                FacetHelper.resolveCategoryPath(book),
+                book,
+              ));
+  }
 
   /// כרטיסייה חכמה בעריכה נשארת חכמה גם לפני שהזמינות נבדקה; אחרת הדיאלוג
   /// נפתח במצב רגיל ו"עדכן חיפוש" פותח כרטיסייה רגילה חדשה (issue #1892).
@@ -1171,30 +1191,34 @@ class _SearchDialogState extends State<SearchDialog> {
     }
     _disposeHandedOffExistingTab();
     if (_ownsSearchTab) {
-      if (widget.editTab == null) {
-        // מצב החיפוש והפרמטרים (אפשרויות לפי מצב + מרווח) נשמרים לסשן
-        // הנוכחי; בהפעלה הבאה חוזרים לברירת המחדל (חיפוש רגיל).
-        _rememberSessionOptionsForMode(config.searchMode);
-        SearchDefaults.rememberSessionMode(
-          config.searchMode,
-          scope: _defaultsScope,
-        );
-        if (config.searchMode != SearchMode.fuzzy) {
-          SearchDefaults.rememberSessionAnyOrder(
-            config.anyOrder,
-            scope: _defaultsScope,
-          );
-        }
-        if (config.searchMode == SearchMode.advanced) {
-          SearchDefaults.rememberSessionMatchPolicy(
-            config.matchPolicy,
-            scope: _defaultsScope,
-          );
-        }
-      }
+      // מצב החיפוש והפרמטרים (אפשרויות לפי מצב + מרווח) נשמרים לסשן
+      // הנוכחי; בהפעלה הבאה חוזרים לברירת המחדל (חיפוש רגיל). עריכה
+      // נשמרת רק כשהוגשה — ב-[_applyEditToTarget].
+      if (widget.editTab == null) _rememberSessionSearchState(config);
       _searchTab.dispose();
     }
     super.dispose();
+  }
+
+  /// מצב החיפוש, האפשרויות לפי מצב, הסדר וטווח הקרבה — לזיכרון הסשן.
+  void _rememberSessionSearchState(SearchConfiguration config) {
+    _rememberSessionOptionsForMode(config.searchMode);
+    SearchDefaults.rememberSessionMode(
+      config.searchMode,
+      scope: _defaultsScope,
+    );
+    if (config.searchMode != SearchMode.fuzzy) {
+      SearchDefaults.rememberSessionAnyOrder(
+        config.anyOrder,
+        scope: _defaultsScope,
+      );
+    }
+    if (config.searchMode == SearchMode.advanced) {
+      SearchDefaults.rememberSessionMatchPolicy(
+        config.matchPolicy,
+        scope: _defaultsScope,
+      );
+    }
   }
 
   /// טאב זמני שנמסר לדיאלוג (איתור, ספרייה) ואינו פתוח — נסגר עם ה-bloc שלו.
@@ -1391,6 +1415,9 @@ class _SearchDialogState extends State<SearchDialog> {
       normalizedParameters: normalizedParameters,
       normalizedNegativeParameters: normalizedNegativeParameters,
     )) {
+      if (widget.editTab != null) {
+        SearchDialogQuery.saveLastTyping(_searchTab.queryController.text);
+      }
       Navigator.of(context).pop();
       return;
     }
@@ -1456,6 +1483,9 @@ class _SearchDialogState extends State<SearchDialog> {
       ),
     );
 
+    // גם עריכה שנפתחת כטאב חדש היא החיפוש האחרון (#7860).
+    SearchDialogQuery.saveLastTyping(_searchTab.queryController.text);
+
     // סגירת הדיאלוג
     Navigator.of(context).pop();
 
@@ -1485,14 +1515,7 @@ class _SearchDialogState extends State<SearchDialog> {
       return;
     }
     final book = widget.semanticBook;
-    final bookFacet =
-        _lockedSemanticBookFacet ??
-        (book == null
-            ? null
-            : FacetHelper.buildBookFacet(
-                FacetHelper.resolveCategoryPath(book),
-                book,
-              ));
+    final bookFacet = _semanticBookFacet;
     final input = _searchTab.queryController.text;
     final parsedCategory =
         bookFacet == null && input != _historySemanticSearch?.options.query
@@ -1604,6 +1627,8 @@ class _SearchDialogState extends State<SearchDialog> {
   }) {
     _semanticSubmitted = true;
     _existingTabHandedOff = !widget.returnResultOnSubmit;
+    // החיפוש החכם שהוגש — גם מעריכה — הוא ההקלדה האחרונה (#7860).
+    SearchDialogQuery.saveLastTyping(_searchTab.queryController.text);
     if (lockedBookFacet == null) {
       SearchDefaults.rememberSessionSemantic(true, scope: _defaultsScope);
     }
@@ -1733,10 +1758,11 @@ class _SearchDialogState extends State<SearchDialog> {
     required SearchModeScopedParameters normalizedNegativeParameters,
   }) {
     final selections = _allPluginSearchSelections();
+    final scope = _pluginSearchScope;
     final targets = _pluginSearchDialogRegistry.getAll().where((record) {
       final item = record.$2;
       return item.openPluginOnSubmit &&
-          item.isVisibleIn(mode) &&
+          item.isVisibleIn(mode, scope) &&
           selections[_pluginSelectionKey(record.$1, item.id)] == true;
     }).toList();
     if (targets.isEmpty) return false;
@@ -1775,6 +1801,17 @@ class _SearchDialogState extends State<SearchDialog> {
     required SearchModeScopedParameters normalizedNegativeParameters,
   }) {
     final target = widget.editTab!;
+    // החיפוש שהוגש הוא עכשיו החיפוש האחרון: "חיפוש" בסרגל הצד חוזר אליו
+    // ולא לשאילתה שלפני העריכה (#7966). הקלדה בלי הגשה אינה נשמרת.
+    SearchDialogQuery.saveLastTyping(_searchTab.queryController.text);
+    if (mode != SearchMode.fuzzy) {
+      SearchDefaults.rememberSessionDistance(
+        distance,
+        mode,
+        scope: _defaultsScope,
+      );
+    }
+    _rememberSessionSearchState(configuration);
     _query.copyParametersTo(
       target,
       query: query,
@@ -2008,6 +2045,14 @@ class _SearchDialogState extends State<SearchDialog> {
         scopeSelection: _scopeSelection,
         pluginSelections: _allPluginSearchSelections(),
       ),
+      // דיאלוג שנעול לספר מחפש בו, ולא בהיקף שנבחר לחיפוש בספרייה.
+      pluginPlace: switch (_semanticBookFacet) {
+        final facet? => PluginFilterSearchScope(
+          [facet],
+          library: context.read<LibraryBloc?>()?.state.loadedLibrary,
+        ),
+        null => _hasScopeFilter ? _pluginSearchScope : null,
+      },
     );
 
     final distanceWidget = FuzzyDistance(
@@ -2255,9 +2300,10 @@ class _SearchDialogState extends State<SearchDialog> {
   Set<String> _disabledSearchOptionIds(SearchState state) {
     if (!_supportsPluginSearchDialogItems) return const {};
     final mode = state.configuration.searchMode;
+    final scope = _pluginSearchScope;
     return {
       for (final record in _pluginSearchDialogRegistry.getAll())
-        if (record.$2.isVisibleIn(mode) &&
+        if (record.$2.isVisibleIn(mode, scope) &&
             _pluginSelectionValue(record.$1, record.$2))
           ...record.$2.disabledOptionsFor(mode),
     };
@@ -2289,9 +2335,10 @@ class _SearchDialogState extends State<SearchDialog> {
 
   List<(String, PluginSearchDialogItem)> _visiblePluginItems(SearchMode mode) {
     if (!_supportsPluginSearchDialogItems) return const [];
+    final scope = _pluginSearchScope;
     return _pluginSearchDialogRegistry
         .getAll()
-        .where((record) => record.$2.isVisibleIn(mode))
+        .where((record) => record.$2.isVisibleIn(mode, scope))
         .toList();
   }
 
@@ -2393,6 +2440,7 @@ class _SearchDialogState extends State<SearchDialog> {
 
   @override
   Widget build(BuildContext context) {
+    context.select((LibraryBloc? bloc) => bloc?.state.loadedLibrary);
     final screenHeight = MediaQuery.sizeOf(context).height;
     final isCompact = WindowClass.of(context).isCompact;
     // גובה קבוע: פתיחת "אפשרויות נוספות" או מעבר מצב לא מקפיצים את החלון.

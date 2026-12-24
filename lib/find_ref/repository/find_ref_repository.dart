@@ -1507,6 +1507,28 @@ class FindRefRepository {
         ? (_loadUserBooks()..ignore())
         : null;
 
+    var books = _BookSearch(
+      injected: searchReferenceBooks,
+      queryTokens: queryTokens,
+      visibility: visibility,
+    );
+    _FindRefSearch searchFor(
+      List<String> tokens,
+      _BookSearch books,
+      _BookDetection detection,
+    ) => _FindRefSearch(
+      rawQuery: query.ref,
+      queryTokens: tokens,
+      dibburPrefix: query.dibbur?.prefix,
+      visibility: visibility,
+      books: books,
+      detection: detection,
+      bookMatchRanks: _bookMatchRanks(detection, tokens),
+      includePersonalBooks: includePersonalBooks,
+      userBooks: userBooks,
+      personal: personal,
+    );
+
     // מצב "דור + נושא": "ראשונים סנהדרין" / "סנהדרין ראשונים" → כל הראשונים על
     // סנהדרין. בלי תוצאות — נופלים למסלול הרגיל.
     final eraQuery = namedLaws == null ? _detectEraQuery(queryTokens) : null;
@@ -1514,31 +1536,54 @@ class FindRefRepository {
       final eraResults = await _awaitCurrent(
         _findByEra(eraQuery.era, eraQuery.topicTokens, visibility, personal),
       );
-      if (eraResults.isNotEmpty) return eraResults;
+      if (eraResults.isNotEmpty) {
+        final available = _maxResultCap - eraResults.length;
+        if (!includePersonalBooks || available <= 0) return eraResults;
+        final search = searchFor(queryTokens, books, (
+          hits: const [],
+          phraseTokenCount: 0,
+          secondaryPhraseTokenCount: const {},
+        ));
+        final secondary = <DbReferenceResult>[];
+        await _addSecondaryBookResults(secondary, search);
+        if (secondary.isEmpty) return eraResults;
+        final ranked = _rankResults(
+          suppressDeeperVariants(
+            _dedupeRefs(secondary, queryTokens: queryTokens),
+          ),
+          queryTokens,
+          bookMatchRanks: search.bookMatchRanks,
+          rawQuery: query.ref,
+          personal: personal,
+        );
+        // רק ספר שכל מילות השאילתה בשמו (או בתיקייה ובכותרת) קודם לספרי
+        // הדור. "ראש" הוא גם תחילת "ראשונים", ובלי זה "ראשונים ראש השנה"
+        // הקדים כל ספר אישי ששמו "ליקוטי ראשונים ...".
+        final words = _nameWords(ref);
+        final first = <DbReferenceResult>[], last = <DbReferenceResult>[];
+        for (final result in ranked) {
+          final names = _nameWords(
+            '${result.bookPath} ${result.title} ${result.reference}',
+          );
+          final namesQuery = words.every(
+            (w) => names.any((n) => _startsWithWord(n, w)),
+          );
+          (namesQuery ? first : last).add(result);
+        }
+        return [
+          ...first.take(available),
+          ...eraResults,
+          if (first.length < available) ...last.take(available - first.length),
+        ];
+      }
     }
 
-    var books = _BookSearch(
-      injected: searchReferenceBooks,
-      queryTokens: queryTokens,
-      visibility: visibility,
-    );
     Future<List<DbReferenceResult>> resultsFor(
       List<String> tokens,
       _BookSearch books,
       _BookDetection detection,
     ) {
-      final search = _FindRefSearch(
-        rawQuery: query.ref,
-        queryTokens: tokens,
-        dibburPrefix: query.dibbur?.prefix,
-        visibility: visibility,
-        books: books,
-        detection: detection,
-        bookMatchRanks: _bookMatchRanks(detection, tokens),
-        includePersonalBooks: includePersonalBooks,
-        userBooks: userBooks,
-        personal: personal,
-      );
+      final search = searchFor(tokens, books, detection);
       return tokens.length == 1
           ? _singleWordResults(search)
           : _multiWordResults(search, repository);
@@ -2994,6 +3039,17 @@ class FindRefRepository {
     }
   }
 
+  static List<String> _nameWords(String text) => _SecondaryBook._tokens(
+    bookNameMatchForm(normalizeForFindRefMatch(text)),
+  );
+
+  /// [name] מתחיל ב-[word], גם אחרי ו' החיבור ("ואחרונים").
+  static bool _startsWithWord(String name, String word) =>
+      name.startsWith(word) ||
+      (name.length > word.length &&
+          name.codeUnitAt(0) == 0x05D5 &&
+          name.startsWith(word, 1));
+
   /// ספרי המסדים המצורפים הגלויים, מסד אחרי מסד לפי סדר העדיפות. כל מסד
   /// נחקר דרך המאגר המוקשח שלו: כותרת, כינויים, תוכן עניינים ו-`line_ref`.
   Future<List<DbReferenceResult>> _searchAttachedLibraries(
@@ -3863,7 +3919,20 @@ class FindRefRepository {
       start--;
     }
     if (start == 0) return const [];
-    return termTokens.sublist(start);
+    final section = termTokens.sublist(start);
+    // "תוספות בק" של "תוספות על בבא קמא": "בק" הוא ראשי התיבות של המשך השם, לא
+    // חלק בתוכו. בחיפוש ה-TOC הוא נקרא הפוך כדף קב (#7973).
+    final at = hit.titleTokens.indexOf(termTokens[start - 1]);
+    final rest = at < 0
+        ? const <String>[]
+        : hit.titleTokens.skip(at + 1).skipWhile((word) => word == 'על');
+    if (section.length == 1 &&
+        rest.length >= 2 &&
+        section.single.replaceAll(RegExp('["\'״׳]'), '') ==
+            rest.map((word) => word[0]).join()) {
+      return const [];
+    }
+    return section;
   }
 
   /// "חומ" ← "חושן משפט": צורת החלק המלאה, כפי שהיא ב-heRef, מתוך כינוי אחר

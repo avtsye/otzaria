@@ -15,6 +15,11 @@ import 'package:otzaria/core/windowing/app_window_keys.dart';
 import 'package:otzaria/core/windowing/window_fullscreen_top_bar.dart';
 import 'package:otzaria/book_protection/utils/copy_guard.dart';
 import 'package:otzaria/bookmarks/view/book_bookmarks_action.dart';
+import 'package:otzaria/bookmarks/bloc/bookmark_bloc.dart';
+import 'package:otzaria/bookmarks/bloc/bookmark_state.dart';
+import 'package:otzaria/workspaces/workspace_scope.dart';
+import 'package:otzaria/bookmarks/models/bookmark.dart';
+import 'package:otzaria/bookmarks/view/bookmark_screen.dart';
 import 'package:otzaria/book_common/view/parallel_editions_action.dart';
 import 'package:otzaria/plugins/utils/reader_plugin_toolbar_actions.dart';
 
@@ -105,6 +110,7 @@ import 'package:otzaria/plugins/utils/plugin_toolbar_actions.dart';
 import 'package:otzaria/plugins/services/context_menu_registry.dart';
 import 'package:otzaria/plugins/services/plugin_runtime_dispatcher.dart';
 import 'package:otzaria/plugins/utils/plugin_context_menu_entries.dart';
+import 'package:otzaria/plugins/utils/plugin_filter_book_resolver.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/search/in_book_search_settings.dart';
 import 'package:otzaria/text_book/view/selection/plugin_selection_payload.dart';
@@ -143,6 +149,13 @@ const String _viewModePage = 'page';
 const String _viewModeFixed = 'fixed';
 // פעולה (לא מצב תצוגה): פתיחת כרטיסיית מפרשים נפרדת
 const String _actionOpenCommentatorsTab = 'open_commentators_tab';
+
+/// כרטיסיית מפרשים מוצעת אלא אם הטעינה הסתיימה ולספר אין אף מפרש (#7847).
+/// בזמן הטעינה הפריט נשאר, כדי שלא יהבהב בספר שיש בו מפרשים.
+bool _offersCommentatorsTab(TextBookLoaded state) =>
+    !state.commentatorsLoaded ||
+    !state.commentatorsLoadSucceeded ||
+    state.availableCommentators.isNotEmpty;
 
 /// האם רענון הספרייה [libState] שינה את תוכן ספר אישי [book] או את כותרותיו.
 bool _userBookChangedByLibraryReload(TextBook book, LibraryState libState) {
@@ -198,6 +211,8 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
   late final StreamSubscription<SettingsState> _settingsSub;
   late final StreamSubscription<TextBookState> _textBookSub;
   StreamSubscription<LibraryState>? _libraryReloadSub;
+  StreamSubscription<BookmarkState>? _bookmarksSub;
+  WorkspaceScope _bookmarkScope = WorkspaceScope.all;
   bool _pendingTextDisplayPolicyReload = false;
   bool _pendingFontFamilyReload = false;
   bool _pendingNikudSettingsReload = false;
@@ -377,15 +392,17 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
 
     // וודא שהמיקום הנוכחי נשמר בטאב
 
-    // אם יש טקסט חיפוש (searchText), נתחיל בלשונית 'חיפוש' (שנמצאת במקום ה-2)
-    // אחרת, נתחיל בלשונית 'ניווט' (שנמצאת במקום ה-0)
+    // עם searchText מתחילים בלשונית 'חיפוש', ואחרת ב'ניווט'.
     // highlightText לא פותח את חלונית החיפוש
-    final int initialIndex = widget.tab.searchText.isNotEmpty ? 2 : 0;
-    _searchTabAutoSelected = initialIndex != 0;
+    _watchBookBookmarks();
+    _searchTabAutoSelected = widget.tab.searchText.isNotEmpty;
+    final initialIndex = _searchTabAutoSelected
+        ? _searchTabIndex
+        : _navTabIndex;
 
     // יוצרים את בקר הלשוניות עם האינדקס ההתחלתי שקבענו
     tabController = TabController(
-      length: 3, // ברירת מחדל, יעודכן ב-_checkAltTitles
+      length: _tabCount,
       vsync: this,
       initialIndex: initialIndex,
       animationDuration: AppMotion.tabSwitch,
@@ -510,6 +527,9 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _bookmarkScope = WorkspaceScope.of(context, listen: true);
+    final bookmarks = context.read<BookmarkBloc?>();
+    if (bookmarks != null) _updateBookBookmarks(bookmarks.state);
     _syncSearchHostActiveTab();
   }
 
@@ -560,29 +580,70 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
       final hasAltTitles = structures.isNotEmpty || usableDibburim.isNotEmpty;
       if (hasAltTitles != _hasAltTitles) {
         setState(() {
+          final previousSearchIndex = _searchTabIndex;
           _hasAltTitles = hasAltTitles;
-
-          // Recreate tab controller with correct length
-          final int newLength = hasAltTitles ? 3 : 2;
-          // Adjust index if needed
           int newIndex = tabController.index;
-          if (newIndex >= newLength) {
-            newIndex = newLength - 1;
+          // חיפוש וסימניות נשארים באותה לשונית כשהכותרות הנוספות משתנות.
+          if (newIndex >= previousSearchIndex) {
+            newIndex += hasAltTitles ? 1 : -1;
           }
-
-          tabController.dispose();
-          tabController = TabController(
-            length: newLength,
-            vsync: this,
-            initialIndex: newIndex,
-            animationDuration: AppMotion.tabSwitch,
-          );
-          tabController.addListener(_handleTabChange);
-          _syncSearchHostActiveTab();
+          _replaceTabController(newIndex);
         });
       }
     } catch (e) {
       debugPrint('Error checking alt titles: $e');
+    }
+  }
+
+  // הסימניות באינדקס 0 (ימין ב-RTL) כשהן קיימות, ושאר הלשוניות זזות באחד.
+  int get _navTabIndex => _hasBookmarks ? 1 : 0;
+  int get _searchTabIndex => _navTabIndex + (_hasAltTitles ? 2 : 1);
+  int get _tabCount => _searchTabIndex + 1;
+
+  void _replaceTabController(int index) {
+    tabController.dispose();
+    tabController = TabController(
+      length: _tabCount,
+      vsync: this,
+      initialIndex: index.clamp(0, _tabCount - 1),
+      animationDuration: AppMotion.tabSwitch,
+    );
+    tabController.addListener(_handleTabChange);
+    _syncSearchHostActiveTab();
+  }
+
+  /// לשונית הסימניות קיימת רק כשיש לספר הזה סימניות.
+  void _watchBookBookmarks() {
+    final bloc = context.read<BookmarkBloc?>();
+    if (bloc == null) return;
+    _bookmarkScope = WorkspaceScope.of(context);
+    _hasBookmarks = _hasVisibleBookmarks(bloc.state);
+    _bookmarksSub = bloc.stream.listen(_updateBookBookmarks);
+  }
+
+  bool _hasVisibleBookmarks(BookmarkState state) {
+    final identity = bookIdentity(widget.tab.book);
+    return state.bookmarks.any(
+      (bookmark) =>
+          _bookmarkScope.isVisible(bookmark.workspaceId) &&
+          bookIdentity(bookmark.book) == identity,
+    );
+  }
+
+  void _updateBookBookmarks(BookmarkState state) {
+    if (!mounted) return;
+    final has = _hasVisibleBookmarks(state);
+    if (has == _hasBookmarks) return;
+    final index = tabController.index;
+    final wasShowing = _hasBookmarks && index == 0;
+    setState(() {
+      _hasBookmarks = has;
+      _replaceTabController(wasShowing ? _navTabIndex : index + (has ? 1 : -1));
+    });
+    if (wasShowing) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _focusActiveTabSearchField();
+      });
     }
   }
 
@@ -609,7 +670,7 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     final state = context.read<TextBookBloc>().state;
     if (state is! TextBookLoaded || !state.showLeftPane) return;
     final index = tabController.index;
-    if (index == (_hasAltTitles ? 2 : 1)) {
+    if (index == _searchTabIndex) {
       textSearchFocusNode.requestFocus();
     } else {
       _searchHost.openCollapsibleSearch(index);
@@ -715,6 +776,7 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
   }
 
   bool _hasAltTitles = true; // נניח שיש בהתחלה, נעדכן אחרי בדיקה
+  bool _hasBookmarks = false;
 
   /// מבנה הפרקים של המסכת (alt-TOC); בלעדיו אין ניווט בין פרקים.
   AltTocStructure? _chapters;
@@ -749,6 +811,7 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     _settingsSub.cancel();
     _textBookSub.cancel();
     _libraryReloadSub?.cancel();
+    _bookmarksSub?.cancel();
     super.dispose();
   }
 
@@ -806,11 +869,11 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
 
     // טיפול מיוחד לאינדקס 1 - אם זה אמור להיות חיפוש
     // צריך לבדוק אם יש כותרות חלופיות
-    int targetIndex = index;
+    int targetIndex = _navTabIndex + index;
     if (index == 1) {
       // אם מבקשים אינדקס 1, זה יכול להיות חיפוש או כותרות
       // נבדוק אם יש כותרות חלופיות - אם כן, חיפוש הוא באינדקס 2
-      targetIndex = _hasAltTitles ? 2 : 1;
+      targetIndex = _searchTabIndex;
 
       // טקסט מסומן הוא חיפוש חדש: מתחיל מברירות המחדל השמורות.
       if (searchText != null && searchText.trim().isNotEmpty) {
@@ -840,7 +903,7 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     tabController.index = validIndex;
 
     // אם זה חיפוש, נתן פוקוס לשדה החיפוש
-    if (targetIndex == (_hasAltTitles ? 2 : 1)) {
+    if (targetIndex == _searchTabIndex) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           textSearchFocusNode.requestFocus();
@@ -1168,7 +1231,7 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     if (forward == null) return null;
     return historyTooltip(
       context,
-      refFromTocList(forward.line, state.tableOfContents),
+      widget.tab.describeReadingAnchor(state, forward),
       'מעבר קדימה',
       'מעבר קדימה אל {place}',
     );
@@ -1194,7 +1257,7 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
           widget: ReaderBackButton(
             lines: widget.tab.lines,
             describe: (anchor) =>
-                refFromTocList(anchor.line, state.tableOfContents),
+                widget.tab.describeReadingAnchor(state, anchor),
             compact: AppDensity.of(context).isCompact,
           ),
         ),
@@ -1568,13 +1631,17 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
               onPressed: () =>
                   _onViewModeSelected(context, state, _viewModeFixed),
             ),
-          ActionButtonData(
-            widget: const SizedBox.shrink(),
-            icon: FluentIcons.open_24_regular,
-            tooltip: 'פתח כרטיסיית מפרשים',
-            onPressed: () =>
-                _onViewModeSelected(context, state, _actionOpenCommentatorsTab),
-          ),
+          if (_offersCommentatorsTab(state))
+            ActionButtonData(
+              widget: const SizedBox.shrink(),
+              icon: FluentIcons.open_24_regular,
+              tooltip: 'פתח כרטיסיית מפרשים',
+              onPressed: () => _onViewModeSelected(
+                context,
+                state,
+                _actionOpenCommentatorsTab,
+              ),
+            ),
         ],
       ),
 
@@ -2083,11 +2150,12 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
                 ? OtzariaIcons.book_open_tzurat_hadaf_24_filled
                 : OtzariaIcons.book_open_tzurat_hadaf_24_regular,
           ),
-        const AppMenuEntry(
-          value: _actionOpenCommentatorsTab,
-          label: 'פתח כרטיסיית מפרשים',
-          icon: FluentIcons.open_24_regular,
-        ),
+        if (_offersCommentatorsTab(state))
+          const AppMenuEntry(
+            value: _actionOpenCommentatorsTab,
+            label: 'פתח כרטיסיית מפרשים',
+            icon: FluentIcons.open_24_regular,
+          ),
       ],
     );
   }
@@ -2526,20 +2594,27 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
 
     final tooltip = open != null ? 'הסתר את $title' : 'הצג את $title לצד הספר';
     void toggle() => unawaited(_toggleCompanionBook(open));
+    final label = companionLabelOf(title);
+    final compact = AppDensity.of(context).isCompact;
     return ActionButtonData(
       widget: BarButton.icon(
         tooltip: tooltip,
         icon: FluentIcons.split_vertical_24_regular,
-        label: companionLabelOf(title),
+        label: label,
         selected: open != null,
-        compact: AppDensity.of(context).isCompact,
+        compact: compact,
         onPressed: toggle,
       ),
       icon: FluentIcons.split_vertical_24_regular,
       tooltip: tooltip,
       actionId: ToolbarActionId.companionBook,
-      // The label makes it wider than an icon button.
-      toolbarWidth: 132,
+      // התווית (מודגשת כשבן הזוג פתוח) רחבה מכפתור אייקון (#7967).
+      toolbarWidth: BarButton.labeledToolbarWidth(
+        context,
+        label,
+        compact: compact,
+        selected: open != null,
+      ),
       onPressed: toggle,
     );
   }
@@ -2576,19 +2651,24 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
     final label = state.book.title == 'טור' ? 'שולחן ערוך' : 'טור';
     final tooltip = 'פתח את $label באותו סימן';
     void open() => unawaited(_openTurShulchanAruchPair());
+    final compact = AppDensity.of(context).isCompact;
     return ActionButtonData(
       widget: BarButton.icon(
         tooltip: tooltip,
         icon: FluentIcons.book_open_24_regular,
         label: label,
-        compact: AppDensity.of(context).isCompact,
+        compact: compact,
         onPressed: open,
       ),
       icon: FluentIcons.book_open_24_regular,
       tooltip: tooltip,
       // Neither book has a companion pane, so they share its slot.
       actionId: ToolbarActionId.companionBook,
-      toolbarWidth: 132,
+      toolbarWidth: BarButton.labeledToolbarWidth(
+        context,
+        label,
+        compact: compact,
+      ),
       onPressed: open,
     );
   }
@@ -2908,15 +2988,38 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
               label: 'חיפוש',
             ),
           ],
+          leadingTab: _hasBookmarks
+              ? (
+                  icon: FluentIcons.bookmark_multiple_24_regular,
+                  iconFilled: null,
+                  label: context.settingsText('סימניות בספר זה'),
+                )
+              : null,
         ),
         Expanded(
           child: TabBarView(
             controller: tabController,
             children: [
-              NavPanelSearchSlot(index: 0, child: _buildTocViewer()),
+              if (_hasBookmarks)
+                NavPanelSearchSlot(
+                  key: const ValueKey('bookmarks-navigation'),
+                  index: 0,
+                  child: BookmarkView(
+                    bookFilter: widget.tab.book,
+                    onOpened: _closeLeftPaneIfCovering,
+                    useNavigationSearch: true,
+                  ),
+                ),
+              // מפתחות: הוספת הסימניות בראש לא תעביר מצב בין הלשוניות.
+              NavPanelSearchSlot(
+                key: const ValueKey('toc-navigation'),
+                index: _navTabIndex,
+                child: _buildTocViewer(),
+              ),
               if (_hasAltTitles)
                 NavPanelSearchSlot(
-                  index: 1,
+                  key: const ValueKey('alt-titles-navigation'),
+                  index: _navTabIndex + 1,
                   child: AltTocSidebarView(
                     book: widget.tab.book,
                     dibburim: _dibburim,
@@ -2933,12 +3036,12 @@ class _TextBookViewerBlocState extends State<TextBookViewerBloc>
                     context.read<TextBookBloc>().add(
                       const ToggleLeftPane(true),
                     );
-                    tabController.index = _hasAltTitles ? 2 : 1;
+                    tabController.index = _searchTabIndex;
                     textSearchFocusNode.requestFocus();
                   }
 
                   return NavPanelSearchSlot(
-                    index: _hasAltTitles ? 2 : 1,
+                    index: _searchTabIndex,
                     child: CallbackShortcuts(
                       bindings: <ShortcutActivator, VoidCallback>{
                         LogicalKeySet(
@@ -3619,10 +3722,7 @@ Future<void> _dispatchContextMenuShortcut({
       : 'reader-selection';
   if (resolved == null ||
       !resolved.item.contexts.contains(contextName) ||
-      !resolved.root.showsForBook(
-        bookType: PluginBookIdentity.typeOf(state.book),
-        bookSource: PluginBookIdentity.sourceOf(state.book),
-      )) {
+      !resolved.root.bookFilter.allows(pluginFilterBookOf(state.book))) {
     UiSnack.showError(PluginMessages.contextMenuActionUnavailableHere);
     return;
   }

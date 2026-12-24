@@ -22,6 +22,7 @@ import 'package:otzaria/core/windowing/window_fullscreen_cubit.dart';
 import 'package:otzaria/core/windowing/window_fullscreen_top_bar.dart';
 import 'package:otzaria/shortcuts/keyboard_shortcuts.dart';
 import 'package:window_manager/window_manager.dart' show TitleBarStyle;
+import 'package:otzaria/plugins/models/plugin_book_identity.dart';
 import 'package:otzaria/plugins/repository/plugin_registry_repository.dart';
 import 'package:otzaria/plugins/bloc/plugin_system_bloc.dart';
 import 'package:otzaria/plugins/services/context_menu_registry.dart';
@@ -588,7 +589,10 @@ void main() {
     Future<void> checkShortcut({String? expectedParam}) async {
       final entries = buildPluginContextMenuEntries(
         records: registry.getAll(),
-        selection: const {'type': 'text', 'source': 'user', 'text': 'שורה א'},
+        selection: {
+          ...PluginBookIdentity.toJsonWithUid(tab.book),
+          'text': 'שורה א',
+        },
       );
       expect(entries, hasLength(expectedParam == null ? 0 : 1));
       controller.events.clear();
@@ -615,6 +619,8 @@ void main() {
     for (final (field, restricted) in [
       ('bookTypes', ['docx']),
       ('bookSources', ['library']),
+      ('bookUids', ['id:404']),
+      ('bookCategories', ['/קטגוריה אחרת']),
     ]) {
       registry.removeAll(pluginId);
       for (final instanceId in ['plugin', 'live']) {
@@ -1794,6 +1800,132 @@ void main() {
       },
       variant: TargetPlatformVariant.only(TargetPlatform.windows),
     );
+
+    for (final layout in const [
+      (name: 'בתפריט תצוגת המפרשים', size: Size(1600, 900)),
+      (name: 'ב-overflow', size: Size(250, 900)),
+    ]) {
+      testWidgets(
+        '"פתח כרטיסיית מפרשים" מוסתר ${layout.name} בספר בלי מפרשים (#7847)',
+        (tester) async {
+          final book = TextBook(title: 'ספר בדיקה');
+          // הרשימה עוד נטענת: הפריט מוצג כמו היום (בלי הבהוב בספר עם מפרשים).
+          final bloc = _TestTextBookBloc(_loadedState(book));
+          final tab = TextBookTab(book: book, index: 0, blocOverride: bloc);
+          final tabsBloc = _TestTabsBloc(
+            TabsState(tabs: [tab], currentTabIndex: 0),
+          );
+          final settingsBloc = _TestSettingsBloc(SettingsState.initial());
+
+          addTearDown(() async {
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump();
+            await bloc.close();
+            await tabsBloc.close();
+            await settingsBloc.close();
+            tab.dispose();
+          });
+
+          await _setSurfaceSize(tester, layout.size);
+          await _pumpTextBookScreen(
+            tester,
+            tab: tab,
+            textBookBloc: bloc,
+            tabsBloc: tabsBloc,
+            settingsBloc: settingsBloc,
+            focusRepository: focusRepository,
+            shamorZachorDataProvider: shamorZachorDataProvider,
+            shamorZachorProgressProvider: shamorZachorProgressProvider,
+            bookmarkBloc: bookmarkBloc,
+            personalNotesBloc: personalNotesBloc,
+            tourCubit: tourCubit,
+            isInCombinedView: false,
+          );
+
+          Future<Finder> openViewModeMenu() async {
+            if (layout.size.width > 1000) {
+              await tester.tap(find.byTooltip('בחר תצוגה'));
+              await tester.pumpAndSettle();
+            } else {
+              await tester.tap(
+                find.byIcon(FluentIcons.more_vertical_24_regular),
+              );
+              await tester.pumpAndSettle();
+              // תת-התפריט של מצבי התצוגה נקרא לפי המצב הנוכחי.
+              await tester.tap(find.text('מפרשים מתחת').last);
+              await tester.pumpAndSettle();
+            }
+            expect(find.text('תצוגת טורים'), findsOneWidget);
+            return find.text('פתח כרטיסיית מפרשים');
+          }
+
+          Future<void> closeMenus() async {
+            for (var i = 0; i < 3; i++) {
+              await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+              await tester.pumpAndSettle();
+            }
+          }
+
+          expect(await openViewModeMenu(), findsOneWidget);
+          await closeMenus();
+
+          // הטעינה הסתיימה ואין אף מפרש: הפריט אינו מוצג.
+          bloc.emitStateForTest(
+            _loadedState(book).copyWith(
+              commentatorsLoaded: true,
+              commentatorsLoadSucceeded: true,
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(await openViewModeMenu(), findsNothing);
+          await closeMenus();
+
+          // כשל טעינה אינו מוכיח שאין מפרשים; השארת הפעולה מאפשרת ניסיון חוזר.
+          bloc.emitStateForTest(
+            _loadedState(book).copyWith(commentatorsLoaded: true),
+          );
+          await tester.pumpAndSettle();
+          expect(await openViewModeMenu(), findsOneWidget);
+          await closeMenus();
+
+          // ניסיון חוזר שהצליח ואישר רשימה ריקה מסתיר את הפעולה.
+          bloc.emitStateForTest(
+            _loadedState(book).copyWith(
+              commentatorsLoaded: true,
+              commentatorsLoadSucceeded: true,
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(await openViewModeMenu(), findsNothing);
+          await closeMenus();
+
+          // ספר עם מפרשים: הפריט מוצג כמו היום.
+          bloc.emitStateForTest(
+            _loadedState(book).copyWith(
+              commentatorsLoaded: true,
+              commentatorsLoadSucceeded: true,
+              availableCommentators: const ['רש"י'],
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(await openViewModeMenu(), findsOneWidget);
+          await closeMenus();
+
+          // מפרש ההערות הווירטואלי שומר על אפשרות פתיחת הטאב.
+          bloc.emitStateForTest(
+            _loadedState(book).copyWith(
+              commentatorsLoaded: true,
+              commentatorsLoadSucceeded: true,
+              availableCommentators: const ['הערות'],
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(await openViewModeMenu(), findsOneWidget);
+          await closeMenus();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.windows),
+      );
+    }
 
     testWidgets(
       'אייקון "מפרשים בצד" בסרגל תואם לתפריט ומראה חלונית משמאל ב-RTL (#1868)',
@@ -3593,6 +3725,158 @@ void main() {
       expect(navigations, isEmpty);
     });
   });
+
+  // #8051: במעבר למסך העיון FocusRepository.requestBookContentFocus מבקש
+  // פוקוס לספר שעוד נטען. Flutter שומר בקשה על צומת שלא מחובר ומבצע אותה
+  // כשה-Focus של הספר נבנה, גם מתחת לחלון חיפוש / איתור פתוח.
+  group('בקשת פוקוס לספר שעוד נטען (#8051)', () {
+    late TextBook book;
+    late _TestTextBookBloc bloc;
+
+    Future<void> pumpLoadingBook(WidgetTester tester) async {
+      book = TextBook(title: 'ספר בדיקה');
+      bloc = _TestTextBookBloc(TextBookLoading(book, 0, false, const []));
+      final tab = TextBookTab(book: book, index: 0, blocOverride: bloc);
+      final tabsBloc = _TestTabsBloc(
+        TabsState(tabs: [tab], currentTabIndex: 0),
+      );
+      final settingsBloc = _TestSettingsBloc(SettingsState.initial());
+      addTearDown(() async {
+        await tester.pumpWidget(const SizedBox.shrink());
+        await bloc.close();
+        await tabsBloc.close();
+        await settingsBloc.close();
+        tab.dispose();
+      });
+      await _setSurfaceSize(tester, const Size(1200, 800));
+      await _pumpTextBookScreen(
+        tester,
+        tab: tab,
+        textBookBloc: bloc,
+        tabsBloc: tabsBloc,
+        settingsBloc: settingsBloc,
+        focusRepository: focusRepository,
+        shamorZachorDataProvider: shamorZachorDataProvider,
+        shamorZachorProgressProvider: shamorZachorProgressProvider,
+        bookmarkBloc: bookmarkBloc,
+        personalNotesBloc: personalNotesBloc,
+        tourCubit: tourCubit,
+        isInCombinedView: false,
+        textDirection: TextDirection.rtl,
+      );
+    }
+
+    Future<void> finishLoading(WidgetTester tester) async {
+      bloc.emitStateForTest(_loadedState(book));
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+    }
+
+    Future<FocusNode> openSearchDialog(WidgetTester tester) async {
+      final field = FocusNode(debugLabel: 'dialog field');
+      addTearDown(field.dispose);
+      unawaited(
+        showDialog<void>(
+          context: tester.element(find.byType(TextBookViewerBloc)),
+          builder: (_) => _FocusDialog(fieldFocusNode: field),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(field.hasPrimaryFocus, isTrue);
+      return field;
+    }
+
+    bool readingAreaHasFocus(WidgetTester tester) =>
+        tester.widget<Focus>(_bookKeyFocus).focusNode!.hasFocus;
+
+    for (final restoreWindowFocus in [false, true]) {
+      testWidgets(
+        'חלון שנפתח בזמן הטעינה שומר את הסמן כשהספר נטען '
+        '(שחזור פוקוס חלון: $restoreWindowFocus)',
+        (tester) async {
+          await pumpLoadingBook(tester);
+          focusRepository.requestBookContentFocus();
+          if (restoreWindowFocus) focusRepository.restoreNowForTesting();
+          final field = await openSearchDialog(tester);
+          const editing = TextEditingValue(
+            text: 'שלום עולם',
+            selection: TextSelection.collapsed(offset: 3),
+            composing: TextRange(start: 0, end: 4),
+          );
+          tester.testTextInput.updateEditingValue(editing);
+          await tester.pump();
+          final controller = tester
+              .widget<EditableText>(find.byType(EditableText))
+              .controller;
+          expect(controller.value, editing);
+
+          await finishLoading(tester);
+
+          expect(field.hasPrimaryFocus, isTrue);
+          expect(controller.value, editing);
+          tester.testTextInput.enterText('שלום עולם וברכה');
+          await tester.pump();
+          expect(find.text('שלום עולם וברכה'), findsOneWidget);
+        },
+      );
+    }
+
+    testWidgets('בלי חלון אזור הקריאה מקבל פוקוס כשהספר נטען', (tester) async {
+      await pumpLoadingBook(tester);
+      focusRepository.requestBookContentFocus();
+
+      await finishLoading(tester);
+
+      expect(readingAreaHasFocus(tester), isTrue);
+    });
+
+    testWidgets('ספר שכבר מוצג מקבל פוקוס מיד, וחלון פתוח שומר עליו', (
+      tester,
+    ) async {
+      await pumpLoadingBook(tester);
+      await finishLoading(tester);
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pump();
+      expect(readingAreaHasFocus(tester), isFalse);
+
+      focusRepository.requestBookContentFocus();
+      await tester.pump();
+      expect(readingAreaHasFocus(tester), isTrue);
+
+      final field = await openSearchDialog(tester);
+      focusRepository.requestBookContentFocus();
+      await tester.pump();
+      expect(field.hasPrimaryFocus, isTrue);
+    });
+  });
+}
+
+/// חלון עם שדה, כמו חלון החיפוש / האיתור: נרשם כבעל הפוקוס בשכבת החלונות.
+class _FocusDialog extends StatefulWidget {
+  const _FocusDialog({required this.fieldFocusNode});
+
+  final FocusNode fieldFocusNode;
+
+  @override
+  State<_FocusDialog> createState() => _FocusDialogState();
+}
+
+class _FocusDialogState extends State<_FocusDialog>
+    with DialogFocusRestorerMixin {
+  @override
+  void initState() {
+    super.initState();
+    registerDialogFocusRestorer(widget.fieldFocusNode);
+  }
+
+  @override
+  Widget build(BuildContext context) => Dialog(
+    child: Material(
+      child: TextField(focusNode: widget.fieldFocusNode, autofocus: true),
+    ),
+  );
 }
 
 /// ה-Focus של מסך הספר שמטפל בקיצורי הספר.
