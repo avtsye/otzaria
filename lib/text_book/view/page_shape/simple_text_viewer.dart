@@ -2123,7 +2123,13 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
     if (_navigationKeys.isRepeat(event)) {
       tab.lines.withoutHistory(() => notifier.value++);
     } else {
+      final epoch = tab.lines.navigationEpoch.value;
       notifier.value++;
+      if ((notifier == tab.navNextSegmentNotifier ||
+              notifier == tab.navPreviousSegmentNotifier) &&
+          epoch == tab.lines.navigationEpoch.value) {
+        _navigationKeys.forget(event.logicalKey);
+      }
     }
     return true;
   }
@@ -3278,6 +3284,9 @@ class _SimpleTextViewerState extends State<SimpleTextViewer> {
       bookContent: widget.reportBook != null ? widget.content : loaded?.content,
       isLineLoaded: widget.reportBook == null
           ? loaded?.isContentLineLoaded
+          : null,
+      tableOfContents: widget.reportBook == null
+          ? loaded?.tableOfContents
           : null,
       fontFamily: widget.fontFamily ?? settingsState.fontFamily,
       fontSize: widget.fontSize,
