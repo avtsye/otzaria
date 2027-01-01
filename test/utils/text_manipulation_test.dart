@@ -1,9 +1,9 @@
+import 'package:otzaria/search/models/search_engine_types.dart';
+
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:otzaria/utils/text/text_manipulation.dart';
-import 'package:otzaria_search_engine/otzaria_search_engine.dart'
-    show HighlightPattern;
 
 import '../support/search_engine_test_init.dart';
 
@@ -244,13 +244,20 @@ Future<void> main() async {
         },
       );
 
-      test('a custom gap does not widen a different missing gap', () {
-        const text = 'אמר רבי שמעון בן לקיש';
-        expect(
-          highLight(text, 'אמר שמעון לקיש', spacingValues: const {'0-1': '1'}),
-          text,
-        );
-      });
+      test(
+        'a custom gap does not widen a different missing gap',
+        () {
+          const text = 'אמר רבי שמעון בן לקיש';
+          expect(
+            highLight(
+              text,
+              'אמר שמעון לקיש',
+              spacingValues: const {'0-1': '1'},
+            ),
+            text,
+          );
+        },
+      );
 
       test(
         'a missing gap uses the global distance rather than another override',
@@ -1012,7 +1019,7 @@ Future<void> main() async {
   group('primeHighlightPattern', () {
     // תבנית "מבוססת אינדקס" מזויפת: מדגישה גם את וריאנט שגיאת הכתיב מסה,
     // שה-fallback (שמכיר רק את צורת השאילתה משה) לעולם לא היה מדגיש.
-    const primedPattern = HighlightPattern(
+    final primedPattern = HighlightPattern(
       combinedPattern: '(?:משה|מסה)',
       wordPatterns: ['(?:משה|מסה)'],
       wordBoundaryEligible: [true],
@@ -1123,7 +1130,7 @@ Future<void> main() async {
         spacingValues: const {},
         searchDistance: 0,
         isFuzzy: false,
-        fetch: () async => const HighlightPattern(
+        fetch: () async => HighlightPattern(
           combinedPattern: '(?:[בכלמהוש])?מיעוט',
           wordPatterns: ['מיעוט'],
           wordBoundaryEligible: [true],
@@ -1149,7 +1156,7 @@ Future<void> main() async {
           spacingValues: const {},
           searchDistance: 0,
           isFuzzy: false,
-          fetch: () async => const HighlightPattern(
+          fetch: () async => HighlightPattern(
             combinedPattern: 'מיעוט',
             wordPatterns: ['מיעוט'],
             wordBoundaryEligible: [true],
@@ -1350,6 +1357,34 @@ Future<void> main() async {
           reason: '$style',
         );
       }
+    });
+
+    test('replaceHolyNamesMapped: אותה תוצאה, וטווח כל החלפה בקלט ובפלט', () {
+      const text = 'יְהוָ֣ה ׀ יְהוָ֗ה אֵ֥ל, <b>ליהוה</b> ויגביהוהו';
+      for (final style in HolyNameStyle.values) {
+        final mapped = replaceHolyNamesMapped(text, style: style);
+        expect(mapped.text, replaceHolyNames(text, style: style));
+        expect(mapped.replacements, hasLength(3), reason: '$style');
+        var inputCursor = 0, outputCursor = 0;
+        for (final r in mapped.replacements) {
+          // מה שבין ההחלפות לא השתנה.
+          expect(
+            mapped.text.substring(outputCursor, r.outputStart),
+            text.substring(inputCursor, r.start),
+          );
+          expect(
+            mapped.text.substring(r.outputStart, r.outputEnd),
+            replaceHolyNames(text.substring(r.start, r.end), style: style),
+          );
+          inputCursor = r.end;
+          outputCursor = r.outputEnd;
+        }
+        expect(
+          mapped.text.substring(outputCursor),
+          text.substring(inputCursor),
+        );
+      }
+      expect(replaceHolyNamesMapped('אין שם').replacements, isEmpty);
     });
 
     group('HolyNameStyle.fromStorage', () {

@@ -46,7 +46,6 @@ import 'package:otzaria/settings/engine/settings_repository.dart';
 import 'package:otzaria/update/differential/swap_recovery.dart';
 import 'package:otzaria/tabs/services/windows_jump_list_service.dart';
 import 'package:otzaria/tabs/tabs_repository.dart';
-import 'package:otzaria/data/data_providers/tantivy_data_provider.dart';
 import 'package:otzaria/data/repository/data_repository.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:otzaria/app_bloc_observer.dart';
@@ -61,6 +60,7 @@ import 'package:otzaria/library_update/changes_notes/library_changes_notes.dart'
 import 'package:otzaria/library_update/services/startup_recovery_check.dart';
 
 import 'package:otzaria/search/search_engine_library.dart';
+import 'package:otzaria/search/seforim/seforim_backend.dart';
 import 'package:otzaria/core/app_paths.dart';
 import 'package:otzaria/core/single_instance_lock.dart';
 import 'package:otzaria/core/otzaria_capabilities.dart';
@@ -100,6 +100,7 @@ import 'package:otzaria/core/windowing/dock_progress_listener.dart';
 import 'package:otzaria/core/windowing/runner_window_channel.dart';
 import 'package:otzaria/core/windowing/window_opener.dart';
 import 'package:otzaria/core/windowing/window_manager_app_window_controller.dart';
+import 'package:otzaria/core/windowing/windows_touch_keyboard.dart';
 import 'package:otzaria/settings/services/backup_service.dart';
 import 'package:otzaria/core/http_client_registry.dart';
 import 'package:otzaria/plugins/services/plugin_report_service.dart';
@@ -117,6 +118,7 @@ import 'package:otzaria/plugins/database/plugin_database_bootstrap.dart';
 import 'package:logging/logging.dart';
 import 'package:otzaria/update/app_release_version.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:otzaria/theme/system_motion.dart';
 import 'package:otzaria/theme/app_fonts.dart';
 import 'package:otzaria/widgets/misc/app_cursors.dart';
 import 'package:otzaria/widgets/misc/restart_widget.dart';
@@ -370,6 +372,8 @@ void main(List<String> args) async {
     await _mainWindowRevealedCompleter.future;
     await AttachedLibrariesRepository.instance.preparePortablePaths();
   };
+  // פתיחת האינדקס קוראת מ-SQLite ומהמנוע סינכרונית: אחרי החשיפה, בלי timeout.
+  SeforimBackend.startupGate = () => _mainWindowRevealedCompleter.future;
   // הפורק מריץ את ה-COM ב-thread משלו, ולכן האתחול אינו חוסם ו-timeout מספיק.
   final notificationGate = _mainWindowRevealedCompleter.future.timeout(
     const Duration(seconds: 20),
@@ -412,6 +416,9 @@ void main(List<String> args) async {
   // מנטרל את ההבהוב המובנה (הפרטי ב-EditableTextState) כדי ש-RtlTextField
   // ינהל אותו בעצמו. ראו "ניהול הבהוב הסמן" ב-rtl_text_field.dart.
   EditableText.debugDeterministicCursor = true;
+
+  // "אפקטי הנפשה" ומשך ההודעות של Windows: קריאה אחת בערוץ, לא חוסמת.
+  unawaited(SystemMotion.init());
 
   unawaited(_runDeferredCursorSetup());
 
@@ -605,6 +612,7 @@ Future<void> _runAppBootstrap() async {
       windowManager.ensureInitialized,
     );
     if (Platform.isWindows) {
+      WindowsTouchKeyboard.instance.install();
       // בעלי דיאלוגי הקבצים מהחלון הראשי; בלי לעכב את העלייה.
       unawaited(
         windowManager.getId().then<void>(
@@ -968,7 +976,7 @@ Future<void> _initializeRestartableRuntime() async {
       );
     }),
   );
-  // המסך הראשי קורא למנוע סינכרונית (פיצול שאילתה, הדגשה) כבר בבנייתו.
+  // טאב חיפוש משוחזר של ביטוי רגולרי קורא למנוע סינכרונית כבר בבנייתו.
   await _timedPhase('searchEngine', SearchEngineLibrary.ensureLoaded);
   final previousPluginDecision = PluginSafeMode.ready;
   PluginSafeMode.ready = _runDeferredPluginSafeMode(previousPluginDecision);
@@ -989,23 +997,6 @@ Future<void> _initializeRestartableRuntime() async {
   unawaited(_runDeferredAttachedLibraries());
   unawaited(_runDeferredLibraryChangesNotes());
   unawaited(_runDeferredCapabilitiesWrite());
-  unawaited(_runDeferredBookOrderWarmUp());
-}
-
-/// בונה את טבלאות סדר הקטלוג במנוע, כדי שהחיפוש הממוין הראשון לא ישלם עליהן.
-Future<void> _runDeferredBookOrderWarmUp() async {
-  try {
-    await _mainWindowRevealedCompleter.future.timeout(
-      const Duration(seconds: 20),
-    );
-  } on TimeoutException {
-    // ממשיכים בכל זאת — בלי חימום החיפוש הראשון בונה את הטבלאות בעצמו.
-  }
-  try {
-    await (await TantivyDataProvider.instance.engine).warmBookOrder();
-  } catch (error, stackTrace) {
-    _logNonFatalInitializationError('Book order warm-up', error, stackTrace);
-  }
 }
 
 /// כשקונטיינמנט ה-Job Object לא הוקם, תהליכי msedgewebview2.exe שורדים את

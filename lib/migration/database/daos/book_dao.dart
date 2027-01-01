@@ -105,6 +105,7 @@ class BookDao {
         : '0 AS categoryId';
     // ספר שמוצג לפני תתי-התיקיות של המדף (#6232); במסד ישן — 0.
     final leadsShelf = col('leadsShelf', fallback: '0');
+    final unlisted = col('unlisted', fallback: '0');
     final order = capabilities.hasColumn('book', 'orderIndex')
         ? 'orderIndex, title, id'
         : 'title, id';
@@ -112,7 +113,7 @@ class BookDao {
     if (withFileColumns) {
       return db.select('''
         SELECT id, title, $categoryColumn, ${col('orderIndex')},
-               $leadsShelf, ${col('fileType')}, ${col('filePath')},
+               $leadsShelf, $unlisted, ${col('fileType')}, ${col('filePath')},
                ${col('heShortDesc')}, ${col('heDesc')}
         FROM book
         ${capabilities.hasColumn('book', 'fileType') ? "WHERE COALESCE(fileType, '') NOT IN ('link', 'url')" : ''}
@@ -125,9 +126,13 @@ class BookDao {
         ? ', ${stored('fileType', storedFileTypeKey)}, '
               '${stored('filePath', storedFilePathKey)}'
         : '';
+    final partial = capabilities.hasPartialBooks
+        ? 'id IN (SELECT bookId FROM book_partial)'
+        : '0';
     return db.select('''
       SELECT id, title, $categoryColumn, ${col('orderIndex')}, $leadsShelf,
-             ${col('heShortDesc')}, ${col('heDesc')}$storedFileColumns
+             $unlisted, $partial AS isPartial, ${col('heShortDesc')},
+             ${col('heDesc')}$storedFileColumns
       FROM book
       ORDER BY $order
     ''').toMapList();
@@ -167,6 +172,11 @@ class BookDao {
     final capabilities = await _capabilities;
     if (!capabilities.hasBooks) return const [];
     final db = await database;
+    final partialIds = {
+      if (capabilities.hasPartialBooks)
+        for (final row in db.select('SELECT bookId FROM book_partial'))
+          row['bookId'],
+    };
     return db
         .select(
           capabilities.adaptBookQuery(
@@ -181,6 +191,8 @@ class BookDao {
             'fileType': row['fileType'],
             'categoryId': row['categoryId'],
             'orderIndex': row['orderIndex'],
+            'unlisted': row['unlisted'],
+            'isPartial': partialIds.contains(row['id']) ? 1 : 0,
           },
         )
         .toList();

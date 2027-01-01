@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:isolate';
 
+import 'package:otzaria/search/models/search_engine_types.dart';
 import 'package:bloc_concurrency/bloc_concurrency.dart';
 import 'package:flutter/foundation.dart';
 import 'package:otzaria/history/utils/history_cap.dart';
@@ -17,12 +19,12 @@ import 'package:otzaria/history/bloc/history_state.dart';
 import 'package:otzaria/history/history_repository.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/search/search_query_builder.dart';
-import 'package:otzaria_search_engine/otzaria_search_engine.dart';
 import 'package:otzaria/tabs/models/combined_tab.dart';
 import 'package:otzaria/tabs/models/reading_tab_history.dart';
 import 'package:otzaria/tabs/models/searching_tab.dart';
 import 'package:otzaria/tabs/models/semantic_search_tab.dart';
 import 'package:otzaria/tabs/models/tab.dart';
+import 'package:otzaria/utils/file/hive_utils.dart';
 
 /// חיווי קצר להגדרות החיפוש הכלליות שאינן ברירת מחדל, לתצוגה בפריט
 /// ההיסטוריה (מצב, מרחק, טווח, סדר, התאמת מילים, איחוד תוצאות, רגקס). ערכי
@@ -301,10 +303,32 @@ class HistoryBloc extends Bloc<HistoryEvent, HistoryState> {
     );
   }
 
-  Future<List<Bookmark>> _updateAndSaveHistory(List<Bookmark> snapshots) =>
-      _repository.mutateHistory(
-        (current) => _withSnapshots(current, snapshots),
-      );
+  /// כל ההיסטוריה מפוענחת ונכתבת ב-isolate הכותב, ולא ב-isolate של הממשק.
+  /// רשומות הטאבים חוזרות ל-state כאובייקטים המקוריים, כמו בכתיבה רגילה.
+  Future<List<Bookmark>> _updateAndSaveHistory(List<Bookmark> snapshots) async {
+    final (next, sources) = await _repository.mutateInWorker(
+      _snapshotsApplier(jsonEncode(snapshots)),
+    );
+    return [
+      for (var i = 0; i < next.length; i++)
+        sources[i] < 0 ? next[i] : snapshots[sources[i]],
+    ];
+  }
+
+  // כטקסט JSON: ה-Book של טאב פתוח מצביע על עץ הקטגוריות של הספרייה.
+  // [sources] אומר לכל רשומה מאיזה snapshot היא באה (או -1).
+  static (List<Bookmark>, (List<Bookmark>, List<int>)) Function(List<Bookmark>)
+  _snapshotsApplier(String snapshots) => (current) {
+    final copies = [
+      for (final json in jsonDecode(snapshots) as List)
+        Bookmark.fromJson(castMap(json)),
+    ];
+    final next = _withSnapshots(current, copies);
+    final sources = [
+      for (final b in next) copies.indexWhere((c) => identical(c, b)),
+    ];
+    return (next, (next, sources));
+  };
 
   /// רשומות ההיסטוריה של טאב: אחת לכל חלונית בטאב מפוצל, בסדר התצוגה.
   ///
@@ -363,6 +387,7 @@ class HistoryBloc extends Bloc<HistoryEvent, HistoryState> {
         index: 0,
         isSearch: true,
         semanticSearch: search,
+        createdAt: DateTime.now(),
         workspaceName: workspaceName,
         workspaceId: workspaceId,
       );
@@ -398,6 +423,7 @@ class HistoryBloc extends Bloc<HistoryEvent, HistoryState> {
         book: TextBook(title: text), // Use the original text for the book title
         index: 0, // No specific index for a search
         isSearch: true,
+        createdAt: DateTime.now(),
         // שמירת האפשרויות האפקטיביות (מורחבות מגלובלי לפר-מילה אם רלוונטי)
         // כדי שטעינה חוזרת תייצר את אותו חיפוש בדיוק
         searchOptions: searchingTab.effectiveSearchOptions(query: text),
@@ -434,6 +460,7 @@ class HistoryBloc extends Bloc<HistoryEvent, HistoryState> {
       historySlot: tab.historySlot,
       navigationHistory: navigationHistory,
       workspaceId: workspaceId,
+      createdAt: DateTime.now(),
     );
   }
 

@@ -74,6 +74,7 @@ class DafReaderCommands extends ChangeNotifier {
     required VoidCallback last,
     ValueChanged<int>? step,
     bool Function(TalmudDafRef)? reportCurrentPage,
+    bool hasDafPages = true,
   }) {
     _first = first;
     _previous = previous;
@@ -81,6 +82,9 @@ class DafReaderCommands extends ChangeNotifier {
     _last = last;
     _step = step;
     _reportCurrentPage = reportCurrentPage;
+    if (_hasDafPages == hasDafPages) return;
+    _hasDafPages = hasDafPages;
+    _registryChanged();
   }
 
   void detachNavigation() {
@@ -99,6 +103,12 @@ class DafReaderCommands extends ChangeNotifier {
 
   bool reportCurrentPage(TalmudDafRef page) =>
       _reportCurrentPage?.call(page) ?? false;
+
+  bool _hasDafPages = true;
+
+  /// האם במהדורה יש עמודי דף (`ב-א`). בלעדיהם [nextDaf] עובר עמוד, או כפולה
+  /// בתצוגת ספר, כמו [nextPage], וכך גם שם הכפתור (#8632).
+  bool get hasDafPages => _hasDafPages;
 
   /// דף שלם: שני עמודים.
   void previousDaf() => _step?.call(-2);
@@ -211,8 +221,9 @@ class DafReaderCommands extends ChangeNotifier {
   }) {
     final nextFit = nextFitIsPage ?? _nextFitIsPage;
     final spreads = spreadsAllowed ?? _spreadsAllowed;
+    // קנה המידה משתנה בכל צעד זום, ואף לחצן בסרגל אינו תלוי בו.
+    _scale = scale;
     if (_layout == layout &&
-        _scale == scale &&
         _nextFitIsPage == nextFit &&
         _spreadsAllowed == spreads) {
       return;
@@ -220,7 +231,6 @@ class DafReaderCommands extends ChangeNotifier {
     _nextFitIsPage = nextFit;
     _spreadsAllowed = spreads;
     _layout = layout;
-    _scale = scale;
     _scheduleReport();
   }
 
@@ -239,11 +249,6 @@ class DafReaderCommands extends ChangeNotifier {
   void fitWidth() => _fitWidth?.call();
   void fitHeight() => _fitHeight?.call();
   void setLayout(DafBookLayout layout) => _setLayout?.call(layout);
-  void toggleBook() => setLayout(
-    _layout == DafBookLayout.single
-        ? DafBookLayout.cover
-        : DafBookLayout.single,
-  );
 
   /// הדפסת הבחירה, ובהיעדרה העמוד הנוכחי.
   Future<void> printCurrent() async {

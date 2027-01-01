@@ -1,4 +1,6 @@
+import 'package:otzaria/theme/app_fonts.dart';
 import 'package:otzaria/widgets/navigation/search_result_navigator.dart';
+import 'package:otzaria/search/models/search_engine_types.dart';
 import 'package:otzaria/data/book_identity.dart';
 import 'package:otzaria/library/bloc/library_bloc.dart';
 import 'package:otzaria/plugins/utils/plugin_filter_book_resolver.dart';
@@ -49,7 +51,6 @@ import 'package:otzaria/utils/text/text_manipulation.dart' as utils;
 import 'package:otzaria/widgets/navigation/search_pane_base.dart';
 import 'package:pdfrx/pdfrx.dart';
 import 'package:positioned_sliver_list/positioned_list.dart';
-import 'package:otzaria_search_engine/otzaria_search_engine.dart';
 
 class PdfBookSearchView extends StatefulWidget {
   const PdfBookSearchView({
@@ -1730,10 +1731,8 @@ class SearchResultTile extends StatelessWidget {
     final html = withHolyNamesSetting(text, settingsState);
 
     if (query.isEmpty) {
-      return Text(
-        utils.stripHtmlIfNeeded(html),
-        style: defaultStyle,
-      );
+      final plain = utils.stripHtmlIfNeeded(html);
+      return Text(plain, style: AppFonts.taamimSafeStyle(defaultStyle, plain));
     }
 
     final highlightStyle = style.highlight;

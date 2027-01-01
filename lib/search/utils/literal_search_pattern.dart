@@ -1,7 +1,8 @@
 import 'dart:typed_data';
 
+import 'package:otzaria_search/otzaria_text.dart' as engine;
+
 import 'package:otzaria/utils/text/text_manipulation.dart' as utils;
-import 'package:otzaria_search_engine/otzaria_search_engine.dart' as engine;
 
 final RegExp _whitespaceRun = RegExp(r'\s+');
 final RegExp _htmlContextTokens = RegExp(
@@ -258,6 +259,15 @@ const Map<String, String> _finalToRegularLetter = {
   'ץ': 'צ',
 };
 
+/// הצורה הרגילה של האות הסופית שבסוף [query], כשההתאמה החלקית מתאימה גם לה
+/// (ראו [_partialPhrase]); אחרת `null`. ההדגשה בגוף הספר משתמשת באותו כלל,
+/// אחרת שורה שברשימת התוצאות אינה מודגשת בספר (#8552).
+String? literalPartialRegularLetter(String query) {
+  if (literalQueryWordEdges(query).end) return null;
+  final q = normalizeLiteralQuery(query);
+  return q.isEmpty ? null : _finalToRegularLetter[q[q.length - 1]];
+}
+
 /// הביטוי בלי גבולות המילה, חוץ מהקצוות שב-[edges]. אות סופית בסוף שאילתה
 /// שסופה פתוח מתאימה גם לצורה הרגילה: "מלך" מוצא את "המלכים".
 String? _partialPhrase(
@@ -283,7 +293,7 @@ String? _partialPhrase(
 /// תבנית המנוע ל-[query], שבה כל כינוי נתמך מתאים גם לכתיב המקורי — כל מופע
 /// בנפרד, לפי אותו זיהוי של החיפוש הכללי.
 String? _literalSource(String query) {
-  var source = engine.generateLiteralHighlightPattern(query: query);
+  var source = engine.generateLiteralHighlightPattern(query);
   for (final placeholderWord in utils.holyNamePlaceholders) {
     if (source == null) return null;
     source = _withHolyNameFor(query, source, placeholderWord);
@@ -297,7 +307,7 @@ String _withHolyNameFor(String query, String source, String placeholderWord) {
   if (!query.contains(placeholderWord)) return source;
   // מיקומי המקור משמרים את המיפוי גם כשהטוקנייזר משמיט כתיב שבסוגריים.
   final expandableOffsets = {
-    for (final span in engine.queryWordSpans(query: query))
+    for (final span in engine.queryWordSpans(query))
       if (utils.holyNameForPlaceholderWord(span.word) != null)
         for (final match in placeholderWord.allMatches(
           query.substring(span.start, span.end),
@@ -327,7 +337,7 @@ String _withHolyNameFor(String query, String source, String placeholderWord) {
 /// תבנית המילה בלי גבולות ובלי עטיפת `(?:…)` של הביטוי — כפי שהיא מופיעה
 /// בתוך תבנית של שאילתה ארוכה יותר.
 String? _wordPhrase(String word) {
-  final source = engine.generateLiteralHighlightPattern(query: word);
+  final source = engine.generateLiteralHighlightPattern(word);
   final phrase = source == null ? null : stripWordBoundaryWrapper(source);
   if (phrase == null || !phrase.startsWith('(?:') || !phrase.endsWith(')')) {
     return null;
@@ -341,9 +351,6 @@ String? _wordPhrase(String word) {
 /// [wholeWord] `false` מסיר את גבולות המילה, כך ש"שמים" מתאים גם בתוך "השמים";
 /// רווח בקצה השאילתה משאיר את הגבול שבאותו צד (ראו [literalQueryWordEdges]).
 /// שאילתה של תו אחד נשארת במילים שלמות: בתוך מילה היא מתאימה כמעט לכל דבר.
-///
-/// חובה להיקרא ב-isolate הראשי בלבד — קורא למנוע (flutter_rust_bridge)
-/// שקשור אליו. ב-isolate worker יש לקמפל דרך [compileLiteralPattern].
 LiteralSearchPattern? buildLiteralPattern(
   String query, {
   bool wholeWord = true,

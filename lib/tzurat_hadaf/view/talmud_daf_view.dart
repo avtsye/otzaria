@@ -1,3 +1,4 @@
+import 'package:otzaria/navigation/side_panels/content_covered.dart';
 import 'package:otzaria/widgets/navigation/book_view_fit_action.dart';
 import 'package:flutter/foundation.dart';
 
@@ -37,6 +38,7 @@ import 'package:otzaria/text_display/models/text_display_profile.dart';
 
 import 'daf_selection_actions.dart';
 import 'daf_highlights.dart';
+import 'daf_layout_action.dart';
 import 'daf_toolbar_labels.dart';
 import 'fixed_page_unavailable.dart';
 
@@ -73,7 +75,6 @@ class TalmudDafView extends StatelessWidget {
     this.onTargetTap,
     this.requireCoveredSources = false,
     this.onVisiblePagesChanged,
-    this.onToggleCommentary,
     this.onPrint,
     this.copyText,
     this.commands,
@@ -99,7 +100,6 @@ class TalmudDafView extends StatelessWidget {
     this.onTargetTap,
     this.requireCoveredSources = false,
     this.onVisiblePagesChanged,
-    this.onToggleCommentary,
     this.onPrint,
     this.copyText,
     this.commands,
@@ -135,7 +135,6 @@ class TalmudDafView extends StatelessWidget {
   /// פעולות הספרייה דורשות זהות ספר מאומתת, לרבות כשכתובות ref זהות.
   final bool requireCoveredSources;
   final void Function(TalmudDafRef, List<TalmudDafRef>)? onVisiblePagesChanged;
-  final VoidCallback? onToggleCommentary;
   final Future<bool> Function(DafPrintJob)? onPrint;
   final Future<String> Function(DafSelectionController)? copyText;
   final DafReaderCommands? commands;
@@ -189,7 +188,6 @@ class TalmudDafView extends StatelessWidget {
           onTargetTap: onTargetTap,
           requireCoveredSources: requireCoveredSources,
           onVisiblePagesChanged: onVisiblePagesChanged,
-          onToggleCommentary: onToggleCommentary,
           onPrint: onPrint,
           copyText: copyText,
           commands: commands,
@@ -328,7 +326,6 @@ class TalmudDafPager extends StatefulWidget {
     this.onTargetTap,
     this.requireCoveredSources = false,
     this.onVisiblePagesChanged,
-    this.onToggleCommentary,
     this.onPrint,
     this.copyText,
     this.commands,
@@ -348,7 +345,6 @@ class TalmudDafPager extends StatefulWidget {
   final ValueChanged<DafTextSource>? onTargetTap;
   final bool requireCoveredSources;
   final void Function(TalmudDafRef, List<TalmudDafRef>)? onVisiblePagesChanged;
-  final VoidCallback? onToggleCommentary;
   final Future<bool> Function(DafPrintJob)? onPrint;
   final Future<String> Function(DafSelectionController)? copyText;
   final DafReaderCommands? commands;
@@ -519,10 +515,12 @@ class TalmudDafPagerState extends State<TalmudDafPager> {
           : Settings.getValue<String>(_preferenceKey!);
       _mode = _preferredMode =
           DafBookLayout.values.where((m) => m.name == saved).firstOrNull ??
-          ((Settings.getValue<bool>(
-                    SettingsRepository.keyPdfBookViewByDefault,
-                  ) ??
-                  false)
+          // 'pairs' הוא ערך שמור של תצוגת ספר בזיווג הפוך, שאינה מוצעת עוד.
+          (saved == 'pairs' ||
+                  (Settings.getValue<bool>(
+                        SettingsRepository.keyPdfBookViewByDefault,
+                      ) ??
+                      false)
               ? DafBookLayout.cover
               : DafBookLayout.single);
       _restoreZoom();
@@ -534,6 +532,9 @@ class TalmudDafPagerState extends State<TalmudDafPager> {
       last: () => _go(_ready.pages.length - 1),
       step: _stepBy,
       reportCurrentPage: _reportCurrentPage,
+      hasDafPages: _ready.pages.any(
+        (ref) => TalmudDafPosition.fromStem(ref.page) != null,
+      ),
     );
     _transform.addListener(_syncViewports);
     _continuous.addListener(_syncViewports);
@@ -788,7 +789,7 @@ class TalmudDafPagerState extends State<TalmudDafPager> {
   }
 
   void _requestFocus() {
-    if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
+    if (!mounted || isContentCovered(context)) return;
     _focusNode.requestFocus();
   }
 
@@ -1076,9 +1077,20 @@ class TalmudDafPagerState extends State<TalmudDafPager> {
     if (_ready.pages.isEmpty) return;
     // רק עמודי דף (`ב-א`) באים בזוגות; במהדורה אחרת דף הוא עמוד אחד.
     final paired = TalmudDafPosition.fromStem(_ready.current.stem) != null;
+    // בתצוגת ספר עמוד אחד קדימה נשאר לפעמים באותה כפולה; כאן דף הוא כפולה.
+    if (!paired && _mode != DafBookLayout.single) {
+      return delta > 0 ? _next() : _previous();
+    }
     _go(
       (index + (paired ? delta : delta.sign)).clamp(0, _ready.pages.length - 1),
     );
+  }
+
+  void _changeMode(DafBookLayout mode) {
+    if (mode == _mode) return;
+    _mode = mode;
+    // העברת עמוד קיים בין התצוגות בזמן שתפריט פתוח מעליו שוברת את עץ הנגישות.
+    _pageKeys.clear();
   }
 
   Future<void> _setMode(DafBookLayout mode) async {
@@ -1089,7 +1101,7 @@ class TalmudDafPagerState extends State<TalmudDafPager> {
     _preferredMode = mode;
     setState(() {
       if (latest is TalmudDafReady) _ready = latest;
-      _mode = _spreadsAllowed ? mode : DafBookLayout.single;
+      _changeMode(_spreadsAllowed ? mode : DafBookLayout.single);
       _continuousVisible = [_ready.index];
       _reportedPages = null;
       _manualZoom = false;
@@ -1867,7 +1879,7 @@ class TalmudDafPagerState extends State<TalmudDafPager> {
     if (mode == _mode) return;
     _navigationRevision++;
     _scrollTarget = null;
-    _mode = mode;
+    _changeMode(mode);
     _continuousVisible = [_ready.index];
     _reportedPages = null;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1965,9 +1977,15 @@ class TalmudDafPagerState extends State<TalmudDafPager> {
                               edge: Theme.of(context)
                                   .colorScheme
                                   .outlineVariant,
-                              child: SelectedTextDragRegion.customSelection(
-                                capture: _captureSelectedTextDrag,
-                                child: _menuArea(_buildScene()),
+                              // הרקע בתוך התמונה של ההנפשה: משבצת ריקה (ליד
+                              // העמוד הראשון) שקופה בה, והעמוד החדש נראה דרכה
+                              // לפני שהדף מתהפך (#8608).
+                              child: ColoredBox(
+                                color: AppSurfaces.readerBackground(context),
+                                child: SelectedTextDragRegion.customSelection(
+                                  capture: _captureSelectedTextDrag,
+                                  child: _menuArea(_buildScene()),
+                                ),
                               ),
                             ),
                           ),
@@ -2024,44 +2042,18 @@ class TalmudDafPagerState extends State<TalmudDafPager> {
       actionId: id,
       selected: selected,
     );
-    final spreads = _spreadsAllowed;
-    final modes = [
-      for (final mode in DafBookLayout.values)
-        action(
-          DafToolbarLabels.layoutIcon(mode),
-          mode == DafBookLayout.single || spreads
-              ? t(DafToolbarLabels.layout(mode))
-              : '${t(DafToolbarLabels.layout(mode))} — '
-                    '${t(DafToolbarLabels.spreadsNeedWiderWindow)}',
-          mode == DafBookLayout.single || spreads
-              ? () => unawaited(_setMode(mode))
-              : null,
-          ToolbarActionId.bookLayout,
-          selected: _mode == mode,
-        ),
-    ];
     return FloatingPanel(
       child: ResponsiveActionBar(
         alwaysInMenu: const [],
         actions: [
-          ActionButtonData.split(
-            icon: FluentIcons.book_open_24_regular,
-            tooltip: spreads
-                ? t(DafToolbarLabels.bookView)
-                : t(DafToolbarLabels.spreadsNeedWiderWindow),
-            onPressed: spreads || _mode != DafBookLayout.single
-                ? () => unawaited(
-                    _setMode(
-                      _mode == DafBookLayout.single
-                          ? DafBookLayout.cover
-                          : DafBookLayout.single,
-                    ),
-                  )
-                : null,
-            menuItems: modes,
-            compact: compact,
-            selected: _mode != DafBookLayout.single,
-            actionId: ToolbarActionId.bookLayout,
+          buildDafLayoutAction(
+            context,
+            layout: _mode,
+            onSelected: (layout) {
+              unawaited(_setMode(layout));
+              _requestFocus();
+            },
+            spreadsAllowed: _spreadsAllowed,
           ),
           action(
             FluentIcons.zoom_out_24_regular,
@@ -2096,13 +2088,6 @@ class TalmudDafPagerState extends State<TalmudDafPager> {
             compact: compact,
             translate: context.settingsText,
           ),
-          if (widget.onToggleCommentary != null)
-            action(
-              FluentIcons.panel_right_24_regular,
-              t(DafToolbarLabels.commentaryPane),
-              widget.onToggleCommentary!,
-              ToolbarActionId.commentaryPane,
-            ),
           if (widget.onPrint != null)
             ActionButtonData.split(
               icon: FluentIcons.print_24_regular,

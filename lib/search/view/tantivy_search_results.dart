@@ -2,6 +2,8 @@ import 'package:otzaria/core/windowing/app_window_keys.dart';
 
 import 'dart:async';
 
+import 'package:otzaria/search/models/search_engine_types.dart';
+
 import 'package:otzaria/search/view/search_result_rank_badge.dart';
 import 'package:otzaria/search/search_paint_trace.dart';
 import 'package:otzaria/theme/app_fonts.dart';
@@ -10,6 +12,7 @@ import 'package:flutter/material.dart';
 import 'package:positioned_sliver_list/positioned_sliver_list.dart'
     show ListController, SuperSliverList;
 import 'package:otzaria/widgets/feedback/app_info_banner.dart';
+import 'package:otzaria/widgets/misc/expanding_chevron.dart';
 import 'package:otzaria/widgets/feedback/loading_indicator.dart';
 import 'package:flutter/rendering.dart';
 import 'package:otzaria/theme/app_tokens.dart';
@@ -62,8 +65,6 @@ import 'package:otzaria/widgets/layout/adaptive_side_pane.dart';
 import 'package:otzaria/widgets/layout/side_pane_specs.dart';
 import 'package:otzaria/widgets/layout/result_card_frame.dart';
 import 'package:otzaria/theme/app_motion.dart';
-import 'package:otzaria_search_engine/otzaria_search_engine.dart'
-    show MergedSibling, SearchResult, TextStatus;
 
 /// אזור התוצאות של טאב החיפוש — רשימת גלילה אחת לשני המקורות: תוצאות
 /// המנוע המובנה, ואיתן (כשספק חיצוני של תוסף פעיל) בלוק התוצאות החיצוניות
@@ -122,6 +123,10 @@ class TantivySearchResultsState extends State<TantivySearchResults> {
   final Map<String, SearchResultBookDisplay> _bookDisplays = {};
   final Set<String> _bookDisplayLoads = {};
   bool _isAutoLoadInFlight = false;
+
+  /// הקפיצה לקטגוריה שכבר בוצעה, ותחילת החלון המוצג (#7625).
+  SearchJump? _handledJump;
+  int _shownStart = 0;
   late SearchResultParashaResolver _parashaResolver;
   StreamSubscription<LibraryState>? _parashaCatalogSubscription;
   List<SearchResult>? _pendingParashaResults;
@@ -186,7 +191,9 @@ class TantivySearchResultsState extends State<TantivySearchResults> {
       display = SearchResultBookDisplay.general;
     }
     if (!mounted) return;
-    setState(() => _bookDisplays[key] = display);
+    _bookDisplays[key] = display;
+    // עד הטעינה הכרטיס הוצג בהגדרות הכלליות; רק תצוגה אחרת מצדיקה בנייה.
+    if (display.isTanach || display.bookLayer.isNotEmpty) setState(() {});
   }
 
   Widget _buildSlowSearchNotice(BuildContext context) => Column(
@@ -349,6 +356,78 @@ class TantivySearchResultsState extends State<TantivySearchResults> {
     }
 
     _maybeLoadMore();
+  }
+
+  /// לחיצה על קטגוריה בעץ: גלילה לתוצאה הראשונה שלה בלי לשנות את הסינון
+  /// (#7625). הבקשה שייכת להרצה שבה נלחצה.
+  void scrollToFacet(String facet) {
+    final bloc = context.read<SearchBloc>();
+    bloc.add(
+      JumpToFacet(
+        facet,
+        run: bloc.searchRunId,
+        customSpacing: widget.tab.spacingValues,
+        alternativeWords: widget.tab.alternativeWords,
+        searchOptions: widget.tab.effectiveSearchOptions(
+          query: bloc.state.searchQuery,
+        ),
+        negativeCustomSpacing: widget.tab.negativeSpacingValues,
+        negativeAlternativeWords: widget.tab.negativeAlternativeWords,
+        negativeSearchOptions: widget.tab.effectiveNegativeSearchOptions(
+          query: bloc.state.negativeQuery,
+        ),
+      ),
+    );
+  }
+
+  void _loadEarlier() {
+    final bloc = context.read<SearchBloc>();
+    bloc.add(
+      LoadEarlierResults(
+        customSpacing: widget.tab.spacingValues,
+        alternativeWords: widget.tab.alternativeWords,
+        searchOptions: widget.tab.effectiveSearchOptions(
+          query: bloc.state.searchQuery,
+        ),
+        negativeCustomSpacing: widget.tab.negativeSpacingValues,
+        negativeAlternativeWords: widget.tab.negativeAlternativeWords,
+        negativeSearchOptions: widget.tab.effectiveNegativeSearchOptions(
+          query: bloc.state.negativeQuery,
+        ),
+      ),
+    );
+  }
+
+  /// גלילה לשורה [row] של הרשימה המלאה אחרי הבנייה הבאה, רק אם היא עדיין
+  /// שייכת לאותה הרצה ולאותו חלון, והבקר מחובר לרשימה.
+  void _scrollToRow(
+    int row,
+    int run,
+    bool Function(SearchState state) stillValid,
+  ) {
+    WidgetsBinding.instance
+      ..addPostFrameCallback((_) {
+        if (!mounted ||
+            !_scrollController.hasClients ||
+            !_engineListController.isAttached) {
+          return;
+        }
+        final bloc = context.read<SearchBloc>();
+        final state = bloc.state;
+        final index = row - state.resultsStart;
+        if (bloc.searchRunId != run ||
+            !stillValid(state) ||
+            index < 0 ||
+            index >= state.results.length) {
+          return;
+        }
+        _engineListController.jumpToItem(
+          index: index,
+          scrollController: _scrollController,
+          alignment: 0,
+        );
+      })
+      ..ensureVisualUpdate();
   }
 
   void _maybeLoadMore() {
@@ -949,6 +1028,10 @@ class TantivySearchResultsState extends State<TantivySearchResults> {
   /// ספר שהמנוע מצא בו שורה שהשתנתה מאז האינדוקס עובר לבדיקת הטריות. בזה
   /// אחר זה: כל בדיקה טוענת ספר שלם, והמטמון של הבודק חוסך את החוזרות.
   Future<void> _warnForStaleResults(List<SearchResult> results) async {
+    IndexFreshnessWarner.instance.warnIfBooksLeftOut(
+      indexingBloc: context.read<IndexingBloc?>(),
+      window: AppWindowKeys.of(context),
+    );
     final staleBooks = <String, String>{
       for (final result in results)
         if (result.textStatus == TextStatus.stale && !result.isPdf)
@@ -1085,6 +1168,7 @@ class TantivySearchResultsState extends State<TantivySearchResults> {
               previous.isLoading != current.isLoading ||
               previous.isCounting != current.isCounting ||
               !identical(previous.results, current.results) ||
+              !identical(previous.jump, current.jump) ||
               previous.totalResults != current.totalResults ||
               previous.totalGroups != current.totalGroups ||
               previous.searchQuery != current.searchQuery ||
@@ -1121,6 +1205,26 @@ class TantivySearchResultsState extends State<TantivySearchResults> {
             }
 
             _syncFilteredOutPreview(state);
+
+            final run = context.read<SearchBloc>().searchRunId;
+            final jump = state.jump;
+            if (jump != null && !identical(jump, _handledJump)) {
+              _handledJump = jump;
+              _scrollToRow(
+                jump.row,
+                jump.run,
+                (s) => identical(s.jump, jump),
+              );
+            } else if (state.resultsStart < _shownStart) {
+              // עמוד קודם נוסף מעל: התוצאה שהייתה ראשונה נשארת במקומה.
+              final results = state.results;
+              _scrollToRow(
+                _shownStart,
+                run,
+                (s) => identical(s.results, results),
+              );
+            }
+            _shownStart = state.resultsStart;
 
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (mounted) {
@@ -1338,6 +1442,27 @@ class TantivySearchResultsState extends State<TantivySearchResults> {
       ];
     }
     return [
+      if (state.hasEarlierResults)
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.only(top: 16),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 260),
+                child: ActionButton.neutral(
+                  text: state.isLoading
+                      ? 'טוען...'
+                      : 'טען תוצאות קודמות (${state.resultsStart})',
+                  onPressed: _loadEarlier,
+                  isLoading: state.isLoading,
+                  icon: state.isLoading
+                      ? null
+                      : FluentIcons.arrow_upload_24_regular,
+                ),
+              ),
+            ),
+          ),
+        ),
       _buildEngineListSliver(state),
       // אחרי התוצאות האחרונות: המשך החיפוש בתוסף שהצהיר resultsAction.
       if (!state.hasMoreEngineResults)
@@ -1404,7 +1529,7 @@ class TantivySearchResultsState extends State<TantivySearchResults> {
             }
 
             final remainingText =
-                'טען תוצאות נוספות (${state.pageableTotal - state.results.length})';
+                'טען תוצאות נוספות (${state.pageableTotal - state.resultsStart - state.results.length})';
             return Padding(
               padding: const EdgeInsets.symmetric(vertical: 16.0),
               child: Center(
@@ -1578,7 +1703,7 @@ class TantivySearchResultsState extends State<TantivySearchResults> {
                       child: EngineResultCard(
                         key: _resultCardKeys.putIfAbsent(index, GlobalKey.new),
                         result: result,
-                        rank: index + 1,
+                        rank: state.resultsStart + index + 1,
                         titleText: titleText,
                         wrappedTitleText: wrappedTitleText,
                         snippetSpans: snippet.spans,
@@ -1697,40 +1822,43 @@ class SearchResultOpenInNewTabRegion extends StatelessWidget {
 
 /// חיווי "תוצאות מאוחדות" בתחתית כרטיס: מונה שנפתח לשאר חברות הקבוצה,
 /// ולחיצה על שורה פותחת את המיקום כמו תוצאה ראשית.
-class MergedSiblingsSection extends StatefulWidget {
+class MergedSiblingsSection<S> extends StatefulWidget {
   const MergedSiblingsSection({
     super.key,
     required this.mergedCount,
     required this.siblings,
+    required this.label,
     required this.groupingMode,
     required this.onOpenSibling,
     required this.onOpenSiblingInBackground,
     this.onPreviewSibling,
-    this.referenceForSibling,
   });
 
   /// גודל הקבוצה כולה (כולל הנציג המוצג בכרטיס).
   final int mergedCount;
 
   /// שאר חברות הקבוצה (עד התקרה במנוע — ייתכן ש-mergedCount גדול יותר).
-  final List<MergedSibling> siblings;
+  final List<S> siblings;
+
+  /// The row text of a sibling (title and reference).
+  final String Function(S sibling) label;
 
   final ResultGroupingMode groupingMode;
-  final ValueChanged<MergedSibling> onOpenSibling;
+  final ValueChanged<S> onOpenSibling;
 
   /// "פתח בכרטיסייה חדשה" (תפריט הקשר / לחיצת גלגל) על שורת sibling.
-  final ValueChanged<MergedSibling> onOpenSiblingInBackground;
+  final ValueChanged<S> onOpenSiblingInBackground;
 
   /// כשהתצוגה המקדימה פעילה: לחיצה אחת על שורה עוברת לכאן (טוגל תצוגה)
   /// ולחיצה כפולה פותחת בעיון; null = לחיצה אחת פותחת בעיון כרגיל.
-  final ValueChanged<MergedSibling>? onPreviewSibling;
-  final String Function(MergedSibling)? referenceForSibling;
+  final ValueChanged<S>? onPreviewSibling;
 
   @override
-  State<MergedSiblingsSection> createState() => _MergedSiblingsSectionState();
+  State<MergedSiblingsSection<S>> createState() =>
+      _MergedSiblingsSectionState<S>();
 }
 
-class _MergedSiblingsSectionState extends State<MergedSiblingsSection> {
+class _MergedSiblingsSectionState<S> extends State<MergedSiblingsSection<S>> {
   bool _expanded = false;
 
   String get _badgeText => switch (widget.groupingMode) {
@@ -1751,39 +1879,48 @@ class _MergedSiblingsSectionState extends State<MergedSiblingsSection> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          InkWell(
-            onTap: () => setState(() => _expanded = !_expanded),
-            borderRadius: AppTokens.borderRadiusAll,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 4.0,
-                vertical: 2.0,
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    FluentIcons.layer_24_regular,
-                    size: 16,
-                    color: colorScheme.secondary,
+          Semantics(
+            button: true,
+            // Handle activation here before the result card's Enter shortcut.
+            child: Shortcuts(
+              shortcuts: const {
+                SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+                SingleActivator(LogicalKeyboardKey.numpadEnter):
+                    ActivateIntent(),
+              },
+              child: InkWell(
+                onTap: () => setState(() => _expanded = !_expanded),
+                borderRadius: AppTokens.borderRadiusAll,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4.0,
+                    vertical: 2.0,
                   ),
-                  const SizedBox(width: 6),
-                  Text(
-                    _badgeText,
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: colorScheme.secondary,
-                    ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        FluentIcons.layer_24_regular,
+                        size: 16,
+                        color: colorScheme.secondary,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        _badgeText,
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: colorScheme.secondary,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      ExpandingChevron(
+                        isExpanded: _expanded,
+                        size: 16,
+                        color: colorScheme.secondary,
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 4),
-                  Icon(
-                    _expanded
-                        ? FluentIcons.chevron_up_16_regular
-                        : FluentIcons.chevron_down_16_regular,
-                    size: 16,
-                    color: colorScheme.secondary,
-                  ),
-                ],
+                ),
               ),
             ),
           ),
@@ -1811,8 +1948,7 @@ class _MergedSiblingsSectionState extends State<MergedSiblingsSection> {
                             vertical: 4.0,
                           ),
                           child: Text(
-                            '${sibling.title} — '
-                            '${widget.referenceForSibling?.call(sibling) ?? sibling.reference}',
+                            widget.label(sibling),
                             style: TextStyle(
                               fontSize: 13,
                               color: colorScheme.primary,
@@ -2019,7 +2155,8 @@ class EngineResultCard extends StatelessWidget {
               onOpenSibling: onOpenSibling,
               onOpenSiblingInBackground: onOpenSiblingInBackground,
               onPreviewSibling: onPreviewSibling,
-              referenceForSibling: referenceForSibling,
+              label: (s) =>
+                  '${s.title} — ${referenceForSibling?.call(s) ?? s.reference}',
             ),
         ],
       ),

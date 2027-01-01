@@ -23,6 +23,7 @@
 #include "splash_window.h"
 #include "tab_drag_ole.h"
 #include "taskbar_concealer.h"
+#include "touch_keyboard.h"
 #include "hang_monitor.h"
 #include "startup_watchdog.h"
 #include "utils.h"
@@ -570,6 +571,35 @@ FlutterWindow::~FlutterWindow() {
   }
 }
 
+// "אפקטי הנפשה" ו"משך הצגת הודעות" (הגדרות > נגישות > אפקטים חזותיים).
+// שתי קריאות Win32 של מיקרו-שניות; בכישלון — ברירת המחדל של Windows.
+bool FlutterWindow::ReadSystemMotion() {
+  BOOL animations = TRUE;
+  if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0)) {
+    animations = TRUE;
+  }
+  ULONG seconds = 5;
+  if (!SystemParametersInfoW(SPI_GETMESSAGEDURATION, 0, &seconds, 0)) {
+    seconds = 5;
+  }
+  const bool animations_on = animations != FALSE;
+  const int32_t message_ms = static_cast<int32_t>(seconds) * 1000;
+  const bool changed = animations_on != system_animations_ ||
+                       message_ms != system_message_ms_;
+  system_animations_ = animations_on;
+  system_message_ms_ = message_ms;
+  return changed;
+}
+
+flutter::EncodableValue FlutterWindow::SystemMotionValues() const {
+  flutter::EncodableMap values;
+  values[flutter::EncodableValue("animations")] =
+      flutter::EncodableValue(system_animations_);
+  values[flutter::EncodableValue("messageDurationMs")] =
+      flutter::EncodableValue(system_message_ms_);
+  return flutter::EncodableValue(values);
+}
+
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
     return false;
@@ -1030,6 +1060,22 @@ bool FlutterWindow::OnCreate() {
         }
       });
 
+  system_motion_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "otzaria/system_motion",
+          &flutter::StandardMethodCodec::GetInstance());
+  system_motion_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "read") {
+          ReadSystemMotion();
+          result->Success(SystemMotionValues());
+          return;
+        }
+        result->NotImplemented();
+      });
+
   // Channel for closing the native floating-icon splash window (created in
   // main.cpp before the engine started). Dart invokes "close" when it reveals
   // the main window, so the splash icon disappears exactly as the main window
@@ -1141,6 +1187,29 @@ bool FlutterWindow::OnCreate() {
         result->Success(flutter::EncodableValue(true));
       });
 
+  // ערוץ מקלדת המגע: Dart מחליט מתי (נגיעה מפורשת בשדה כתיבה), כאן רק
+  // מציגים או מסתירים את ה-InputPane של החלון — ראו touch_keyboard.cpp.
+  touch_keyboard_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "otzaria/touch_keyboard",
+          &flutter::StandardMethodCodec::GetInstance());
+  touch_keyboard_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        const std::string& method = call.method_name();
+        if (method != "show" && method != "hide") {
+          result->NotImplemented();
+          return;
+        }
+        const flutter::EncodableValue* arguments = call.arguments();
+        const HWND window = arguments && !arguments->IsNull()
+                                ? OwnWindowArg(arguments, "hwnd")
+                                : GetHandle();
+        result->Success(flutter::EncodableValue(
+            touch_keyboard::SetVisible(window, method == "show")));
+      });
+
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
   InstallPhantomMouseButtonFilter(
       flutter_controller_->view()->GetNativeWindow());
@@ -1185,8 +1254,10 @@ void FlutterWindow::OnDestroy() {
   taskbar_concealer::Stop();
   snap_layouts_channel_.reset();
   splash_channel_.reset();
+  system_motion_channel_.reset();
   multiwindow_channel_.reset();
   jumplist_channel_.reset();
+  touch_keyboard_channel_.reset();
   process_control_channel_.reset();
   if (flutter_controller_) {
     flutter_controller_.reset();
@@ -1236,9 +1307,19 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  const hang_monitor::SysCommandScope system_command(message, wparam);
   if (IsAltEnterMenuCommand(message, wparam, lparam)) return 0;
   if (taskbar_concealer::IsTaskbarCreatedMessage(message)) {
     taskbar_concealer::Refresh();
+  }
+  // לפני Flutter: המנוע מטפל ב-WM_SETTINGCHANGE בעצמו (גודל טקסט). שולחים
+  // רק כשהערכים השתנו, כי ההודעה מגיעה על כל שינוי הגדרה במערכת.
+  if (message == WM_SETTINGCHANGE && system_motion_channel_) {
+    if (ReadSystemMotion()) {
+      system_motion_channel_->InvokeMethod(
+          "changed",
+          std::make_unique<flutter::EncodableValue>(SystemMotionValues()));
+    }
   }
   // נשלחת רק לחלון הראשי: ל-Dart שלו יש את ה-Navigator להצעת הדיווח.
   if (message == hang_monitor::kMsgAppHangRecovered) {
@@ -1287,6 +1368,18 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   // העברה ל-window_manager הייתה משחררת את Ctrl לפני אירוע הגלילה.
   if (message == WM_NCACTIVATE && wparam && hwnd == attention_flash_target_) {
     return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+  }
+
+  // window_manager בולע את המזעור, ובלי ההודעה הזו המנוע ממשיך לצייר בחלון
+  // ממוזער. נמסר רק מצב ה-view, בלי לשנות את גודלו.
+  if (flutter_controller_ && flutter_controller_->engine() &&
+      (message == WM_SHOWWINDOW ||
+       (message == WM_SIZE && (wparam == SIZE_MINIMIZED ||
+                               wparam == SIZE_RESTORED ||
+                               wparam == SIZE_MAXIMIZED)))) {
+    flutter_controller_->engine()->ProcessExternalWindowMessage(
+        flutter_controller_->view()->GetNativeWindow(), message, wparam,
+        lparam);
   }
 
   // Give Flutter, including plugins, an opportunity to handle window messages.

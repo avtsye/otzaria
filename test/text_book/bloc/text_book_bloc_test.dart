@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:otzaria/search/models/search_engine_types.dart';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:otzaria/core/app_paths.dart';
@@ -16,8 +18,6 @@ import 'package:otzaria/models/links.dart';
 import 'package:otzaria/search/in_book_search_preferences.dart';
 import 'package:otzaria/search/models/search_configuration.dart';
 import 'package:otzaria/tabs/models/text_tab.dart';
-import 'package:otzaria_search_engine/otzaria_search_engine.dart'
-    show SearchScope, WordMatchMode;
 import 'package:otzaria/text_book/bloc/text_book_bloc.dart';
 import 'package:otzaria/text_book/bloc/text_book_event.dart';
 import 'package:otzaria/text_book/bloc/text_book_state.dart';
@@ -134,6 +134,39 @@ void main() {
         expect(FixedPagePreferences.get(book), isTrue);
       },
     );
+
+    test('מעבר לצורת הדף ובחזרה מנקה את הבחירה של התצוגה הקודמת', () async {
+      final book = TextBook(title: 'ספר');
+      final bloc = TextBookBloc(
+        repository: _FakeTextBookRepository(),
+        initialState: TextBookInitial.named(book, 10, false, const []),
+      );
+      addTearDown(bloc.close);
+      final loaded = bloc.stream.firstWhere((state) => state is TextBookLoaded);
+      bloc.add(
+        const LoadContent(
+          fontSize: 20,
+          showSplitView: false,
+          removeNikud: false,
+          loadCommentators: false,
+        ),
+      );
+      final selected = (await loaded as TextBookLoaded).copyWith(
+        showPageShapeView: false,
+        selectedTextForNote: 'טקסט מהתצוגה הרגילה',
+        selectedTextSectionIndex: 10,
+      );
+      for (final show in [true, false]) {
+        bloc.emit(selected.copyWith(showPageShapeView: !show));
+        final switched = bloc.stream.firstWhere(
+          (state) => state is TextBookLoaded && state.showPageShapeView == show,
+        );
+        bloc.add(TogglePageShapeView(show, remember: false));
+        final state = await switched as TextBookLoaded;
+        expect(state.selectedTextForNote, isNull);
+        expect(state.selectedTextSectionIndex, isNull);
+      }
+    });
 
     testWidgets(
       'missing page data offers a temporary exit without changing preferences',
